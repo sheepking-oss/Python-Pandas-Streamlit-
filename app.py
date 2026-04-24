@@ -1,16 +1,154 @@
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import re
+
+def chinese_to_arabic(chinese_num):
+    chinese_nums = {
+        '零': 0, '一': 1, '二': 2, '三': 3, '四': 4,
+        '五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+        '两': 2,
+        '壹': 1, '贰': 2, '叁': 3, '肆': 4, '伍': 5,
+        '陆': 6, '柒': 7, '捌': 8, '玖': 9, '〇': 0
+    }
+    units = {
+        '十': 10, '百': 100, '千': 1000,
+        '万': 10000, '亿': 100000000,
+        '拾': 10, '佰': 100, '仟': 1000,
+        '萬': 10000, '億': 100000000
+    }
+    
+    if not chinese_num or not isinstance(chinese_num, str):
+        return None
+    
+    result = 0
+    temp = 0
+    last_unit = 1
+    
+    chinese_num = chinese_num.replace('廿', '二十').replace('卅', '三十')
+    
+    i = 0
+    while i < len(chinese_num):
+        char = chinese_num[i]
+        
+        if char in chinese_nums:
+            temp = chinese_nums[char]
+            if i == len(chinese_num) - 1:
+                result += temp
+        elif char in units:
+            unit = units[char]
+            if temp == 0:
+                temp = 1
+            if unit > last_unit:
+                result = (result + temp) * unit
+                last_unit = unit
+            else:
+                result += temp * unit
+                last_unit = unit
+            temp = 0
+        i += 1
+    
+    if result == 0 and temp > 0:
+        result = temp
+    
+    return result if result > 0 else None
+
+def extract_numeric_value(value, handle_chinese=True):
+    if pd.isna(value):
+        return None
+    
+    value_str = str(value).strip()
+    
+    if value_str == '' or value_str.lower() == 'nan':
+        return None
+    
+    arabic_match = re.search(r'[\d,.]+', value_str)
+    has_arabic = arabic_match is not None
+    
+    chinese_pattern = r'[零一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億〇]+'
+    chinese_match = re.search(chinese_pattern, value_str)
+    has_chinese = chinese_match is not None and handle_chinese
+    
+    result = None
+    
+    if has_arabic:
+        arabic_str = arabic_match.group()
+        arabic_str = arabic_str.replace(',', '').replace('，', '')
+        try:
+            if '.' in arabic_str:
+                result = float(arabic_str)
+            else:
+                result = int(arabic_str)
+        except ValueError:
+            result = None
+    
+    if has_chinese and (result is None or not has_arabic):
+        chinese_str = chinese_match.group()
+        chinese_value = chinese_to_arabic(chinese_str)
+        if chinese_value is not None:
+            if result is None:
+                result = chinese_value
+    
+    ten_thousand_match = re.search(r'万|w', value_str, re.IGNORECASE)
+    hundred_million_match = re.search(r'亿', value_str)
+    
+    if result is not None:
+        if hundred_million_match:
+            result = result * 100000000
+        elif ten_thousand_match:
+            result = result * 10000
+    
+    return result
+
+def smart_extract_price(value):
+    if pd.isna(value):
+        return None
+    
+    value_str = str(value).strip()
+    
+    value_str = re.sub(r'[¥￥$元价格总价约左右大概差不多上下]', '', value_str)
+    value_str = re.sub(r'[\s\u3000\xa0]+', '', value_str)
+    
+    return extract_numeric_value(value_str)
+
+def smart_extract_area(value):
+    if pd.isna(value):
+        return None
+    
+    value_str = str(value).strip()
+    
+    value_str = re.sub(r'[㎡平方米平米平方面积约左右大概差不多上下]', '', value_str)
+    value_str = re.sub(r'[\s\u3000\xa0]+', '', value_str)
+    
+    result = extract_numeric_value(value_str)
+    
+    return result
 
 def load_and_clean_data(file_path):
     df = pd.read_csv(file_path, encoding='utf-8')
     
-    df_cleaned = df.drop_duplicates()
-    df_cleaned = df_cleaned.dropna()
-    df_cleaned['总价'] = df_cleaned['总价'].str.replace('万', '').astype(float)
-    df_cleaned['面积'] = pd.to_numeric(df_cleaned['面积'], errors='coerce')
-    df_cleaned = df_cleaned.dropna()
-    df_cleaned['单价'] = df_cleaned['总价'] / df_cleaned['面积'] * 10000
+    df_cleaned = df.copy()
+    
+    df_cleaned['总价_原始'] = df_cleaned['总价']
+    df_cleaned['面积_原始'] = df_cleaned['面积']
+    
+    df_cleaned['总价_清洗后'] = df_cleaned['总价'].apply(smart_extract_price)
+    df_cleaned['面积_清洗后'] = df_cleaned['面积'].apply(smart_extract_area)
+    
+    df_cleaned = df_cleaned.drop_duplicates()
+    
+    df_cleaned['总价'] = df_cleaned['总价_清洗后']
+    df_cleaned['面积'] = df_cleaned['面积_清洗后']
+    
+    df_cleaned = df_cleaned.dropna(subset=['总价', '面积', '小区名', '朝向', '区县'])
+    
+    df_cleaned['总价'] = df_cleaned['总价'].astype(float)
+    df_cleaned['面积'] = df_cleaned['面积'].astype(float)
+    
+    df_cleaned['单价'] = (df_cleaned['总价'] / df_cleaned['面积']) * 10000
+    df_cleaned['单价'] = df_cleaned['单价'].round(2)
+    
+    df_cleaned = df_cleaned.reset_index(drop=True)
     
     return df, df_cleaned
 
