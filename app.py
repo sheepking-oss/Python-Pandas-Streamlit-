@@ -2,6 +2,153 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import re
+import io
+import chardet
+
+def detect_encoding(file_path):
+    with open(file_path, 'rb') as f:
+        raw_data = f.read(10000)
+        result = chardet.detect(raw_data)
+        return result['encoding'] if result else 'utf-8'
+
+def detect_separator(file_path, encoding='utf-8'):
+    separators = [',', ';', '\t', '|', ' ']
+    try:
+        with open(file_path, 'r', encoding=encoding, errors='ignore') as f:
+            first_lines = [f.readline() for _ in range(5)]
+        
+        for sep in separators:
+            counts = []
+            for line in first_lines:
+                if line.strip():
+                    counts.append(line.count(sep))
+            if len(counts) > 0 and all(c == counts[0] and c > 0 for c in counts):
+                return sep
+        
+        return ','
+    except Exception:
+        return ','
+
+def smart_read_csv(file_path, expected_columns=None):
+    df = None
+    error_messages = []
+    
+    encodings_to_try = ['utf-8', 'gbk', 'gb2312', 'gb18030', 'utf-8-sig', 'latin1']
+    
+    try:
+        detected_encoding = detect_encoding(file_path)
+        if detected_encoding and detected_encoding not in encodings_to_try:
+            encodings_to_try.insert(0, detected_encoding)
+    except Exception:
+        pass
+    
+    for encoding in encodings_to_try:
+        try:
+            sep = detect_separator(file_path, encoding)
+            
+            read_kwargs = {
+                'filepath_or_buffer': file_path,
+                'encoding': encoding,
+                'sep': sep,
+                'on_bad_lines': 'skip',
+                'skip_blank_lines': True,
+                'engine': 'python'
+            }
+            
+            if expected_columns:
+                read_kwargs['usecols'] = lambda x: x in expected_columns
+            
+            df = pd.read_csv(**read_kwargs)
+            
+            if df is not None and len(df.columns) > 0:
+                df.columns = df.columns.str.strip()
+                df = df.apply(lambda x: x.str.strip() if x.dtype == 'object' else x)
+                return df, encoding, sep
+                
+        except Exception as e:
+            error_messages.append(f"编码 {encoding} 失败: {str(e)}")
+            continue
+    
+    if df is None:
+        try:
+            with open(file_path, 'rb') as f:
+                content = f.read()
+            
+            for encoding in encodings_to_try:
+                try:
+                    text = content.decode(encoding, errors='ignore')
+                    
+                    lines = text.split('\n')
+                    lines = [line.strip() for line in lines if line.strip()]
+                    
+                    if len(lines) < 2:
+                        continue
+                    
+                    header = lines[0]
+                    sep = detect_separator_from_line(header)
+                    
+                    rows = []
+                    expected_fields = len(header.split(sep))
+                    
+                    for line in lines[1:]:
+                        if not line.strip():
+                            continue
+                        
+                        fields = line.split(sep)
+                        
+                        if len(fields) == expected_fields:
+                            rows.append(fields)
+                        elif len(fields) > expected_fields:
+                            merged_fields = merge_extra_fields(fields, expected_fields)
+                            if merged_fields:
+                                rows.append(merged_fields)
+                    
+                    if rows:
+                        df = pd.DataFrame(rows, columns=header.split(sep))
+                        df.columns = df.columns.str.strip()
+                        return df, encoding, sep
+                        
+                except Exception:
+                    continue
+                    
+        except Exception:
+            pass
+    
+    raise ValueError(f"无法读取 CSV 文件。尝试过的编码: {encodings_to_try}。错误详情: {'; '.join(error_messages)}")
+
+def detect_separator_from_line(line):
+    separators = [',', ';', '\t', '|']
+    max_count = 0
+    best_sep = ','
+    
+    for sep in separators:
+        count = line.count(sep)
+        if count > max_count:
+            max_count = count
+            best_sep = sep
+    
+    return best_sep
+
+def merge_extra_fields(fields, expected_count):
+    if len(fields) < expected_count:
+        return None
+    
+    if len(fields) == expected_count:
+        return fields
+    
+    result = fields[:expected_count-1]
+    
+    extra_part = ','.join(fields[expected_count-1:])
+    extra_part = extra_part.replace('，', ',')
+    
+    number_match = re.search(r'[\d,.]+', extra_part)
+    if number_match:
+        cleaned_number = number_match.group().replace(',', '')
+        result.append(cleaned_number)
+    else:
+        result.append(extra_part)
+    
+    return result
 
 def chinese_to_arabic(chinese_num):
     chinese_nums = {
@@ -125,7 +272,30 @@ def smart_extract_area(value):
     return result
 
 def load_and_clean_data(file_path):
-    df = pd.read_csv(file_path, encoding='utf-8')
+    load_info = {}
+    
+    try:
+        df, encoding, sep = smart_read_csv(file_path, expected_columns=['区县', '小区名', '面积', '朝向', '总价'])
+        load_info['encoding'] = encoding
+        load_info['separator'] = sep
+        load_info['status'] = 'success'
+        load_info['message'] = f"成功读取文件 (编码: {encoding}, 分隔符: '{sep}')"
+    except Exception as e:
+        try:
+            df = pd.read_csv(
+                file_path,
+                encoding='utf-8',
+                on_bad_lines='skip',
+                engine='python'
+            )
+            load_info['encoding'] = 'utf-8 (fallback)'
+            load_info['separator'] = 'default'
+            load_info['status'] = 'partial_success'
+            load_info['message'] = f"使用备用方案读取文件: {str(e)}"
+        except Exception as e2:
+            raise ValueError(f"无法读取 CSV 文件: {str(e)}. 备用方案也失败: {str(e2)}")
+    
+    df_raw = df.copy()
     
     df_cleaned = df.copy()
     
@@ -134,6 +304,12 @@ def load_and_clean_data(file_path):
     
     df_cleaned['总价_清洗后'] = df_cleaned['总价'].apply(smart_extract_price)
     df_cleaned['面积_清洗后'] = df_cleaned['面积'].apply(smart_extract_area)
+    
+    price_before = len(df_cleaned)
+    area_before = len(df_cleaned)
+    
+    price_nulls = df_cleaned['总价_清洗后'].isnull().sum()
+    area_nulls = df_cleaned['面积_清洗后'].isnull().sum()
     
     df_cleaned = df_cleaned.drop_duplicates()
     
@@ -150,7 +326,10 @@ def load_and_clean_data(file_path):
     
     df_cleaned = df_cleaned.reset_index(drop=True)
     
-    return df, df_cleaned
+    load_info['price_nulls_removed'] = price_nulls
+    load_info['area_nulls_removed'] = area_nulls
+    
+    return df_raw, df_cleaned, load_info
 
 st.set_page_config(page_title='二手房数据可视化面板', layout='wide')
 
@@ -159,12 +338,17 @@ st.title('🏠 二手房数据可视化分析面板')
 file_path = r'c:\CHEN\训练文件夹\Python-Pandas-Streamlit-\二手房数据.csv'
 
 try:
-    df_raw, df_cleaned = load_and_clean_data(file_path)
+    df_raw, df_cleaned, load_info = load_and_clean_data(file_path)
     
     st.markdown("---")
     st.header("📊 数据概览")
     
-    col1, col2, col3, col4 = st.columns(4)
+    if load_info.get('status') == 'success':
+        st.success(f"✅ {load_info.get('message', '数据加载成功')}")
+    elif load_info.get('status') == 'partial_success':
+        st.warning(f"⚠️ {load_info.get('message', '数据部分加载成功')}")
+    
+    col1, col2, col3, col4, col5 = st.columns(5)
     with col1:
         st.metric("原始数据条数", f"{len(df_raw)} 条")
     with col2:
@@ -173,6 +357,9 @@ try:
         st.metric("涉及区县数量", f"{df_cleaned['区县'].nunique()} 个")
     with col4:
         st.metric("小区数量", f"{df_cleaned['小区名'].nunique()} 个")
+    with col5:
+        removed = load_info.get('price_nulls_removed', 0) + load_info.get('area_nulls_removed', 0)
+        st.metric("无效数据已移除", f"{removed} 条")
     
     st.markdown("---")
     st.header("📈 数据可视化分析")
